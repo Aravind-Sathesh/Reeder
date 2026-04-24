@@ -29,6 +29,23 @@ const tabVariants = {
   }),
 };
 
+const detailVariants = {
+  enter: (direction: number) =>
+    direction === 0
+      ? { y: 28, opacity: 0, scale: 0.985 }
+      : { x: direction > 0 ? 36 : -36, opacity: 0, scale: 0.995 },
+  center: {
+    x: 0,
+    y: 0,
+    opacity: 1,
+    scale: 1,
+  },
+  exit: (direction: number) =>
+    direction === 0
+      ? { y: 20, opacity: 0, scale: 0.985 }
+      : { x: direction > 0 ? -24 : 24, opacity: 0, scale: 0.995 },
+};
+
 export default function Home() {
   const [activeTab, setActiveTab] = useState<Tab>('feed');
   const [direction, setDirection] = useState(0);
@@ -167,6 +184,13 @@ export default function Home() {
   const [touchStart, setTouchStart] = useState<{ x: number; y: number } | null>(
     null,
   );
+  const activeScrollContainerRef = useRef<HTMLElement | null>(null);
+  const canPullRefreshRef = useRef(false);
+
+  const findPullRefreshContainer = (target: EventTarget | null) => {
+    if (!(target instanceof Element)) return null;
+    return target.closest<HTMLElement>('[data-pull-refresh-scroll="true"]');
+  };
 
   const handleTabChange = (newTab: Tab) => {
     if (newTab === activeTab) return;
@@ -184,21 +208,53 @@ export default function Home() {
   };
 
   const handleTouchStart = (e: React.TouchEvent) => {
+    if (selectedArticle) return;
+
+    const scrollContainer = findPullRefreshContainer(e.target);
+    activeScrollContainerRef.current = scrollContainer;
+    canPullRefreshRef.current =
+      !!scrollContainer && scrollContainer.scrollTop <= 0 && !isRefreshing;
+
     setTouchStart({ x: e.touches[0].clientX, y: e.touches[0].clientY });
   };
 
   const handleTouchMove = (e: React.TouchEvent) => {
+    if (selectedArticle) return;
     if (!touchStart) return;
+
+    const scrollContainer = activeScrollContainerRef.current;
+    if (!scrollContainer || isRefreshing) return;
+
+    if (scrollContainer.scrollTop > 0) {
+      canPullRefreshRef.current = false;
+      return;
+    }
+
+    const xDiff = e.touches[0].clientX - touchStart.x;
     const yDiff = e.touches[0].clientY - touchStart.y;
-    if (yDiff > 0 && touchStart.y < 100 && !isRefreshing) {
-      setPullProgress(Math.min(yDiff / 2, 100));
+
+    if (Math.abs(yDiff) <= Math.abs(xDiff) || yDiff <= 0) {
+      if (pullProgress > 0) setPullProgress(0);
+      return;
+    }
+
+    if (!canPullRefreshRef.current) return;
+
+    const dragDistance = Math.max(0, yDiff - 8);
+    setPullProgress(Math.min((dragDistance / 90) * 100, 100));
+
+    if (e.cancelable) {
+      e.preventDefault();
     }
   };
 
   const handleTouchEnd = (e: React.TouchEvent) => {
+    if (selectedArticle) return;
     if (!touchStart) return;
     const xDiff = touchStart.x - e.changedTouches[0].clientX;
     const yDiff = e.changedTouches[0].clientY - touchStart.y;
+    const shouldTriggerRefresh =
+      canPullRefreshRef.current && pullProgress >= 58 && !isRefreshing;
 
     if (Math.abs(xDiff) > 50 && Math.abs(xDiff) > Math.abs(yDiff)) {
       const tabs: Tab[] = ['feed', 'saved', 'manage'];
@@ -210,7 +266,7 @@ export default function Home() {
       }
     }
 
-    if (pullProgress > 60 && !isRefreshing) {
+    if (shouldTriggerRefresh) {
       setIsRefreshing(true);
       supabase.functions.invoke('process-feeds').finally(() => {
         fetchArticles().finally(() => {
@@ -221,6 +277,9 @@ export default function Home() {
     } else {
       setPullProgress(0);
     }
+
+    activeScrollContainerRef.current = null;
+    canPullRefreshRef.current = false;
     setTouchStart(null);
   };
 
@@ -317,6 +376,7 @@ export default function Home() {
   };
 
   const handleSelectArticle = (article: Article) => {
+    setArticleDirection(0);
     setSelectedArticle(article);
   };
 
@@ -348,38 +408,13 @@ export default function Home() {
   };
 
   const handleCloseDetail = () => {
+    setArticleDirection(0);
     setSelectedArticle(null);
     if (readTimeout) {
       clearTimeout(readTimeout);
       setReadTimeout(null);
     }
   };
-
-  if (selectedArticle) {
-    return (
-      <AnimatePresence initial={false} custom={articleDirection}>
-        <motion.div
-          key={selectedArticle.id}
-          custom={articleDirection}
-          variants={tabVariants}
-          initial='enter'
-          animate='center'
-          exit='exit'
-          transition={{ type: 'spring', stiffness: 300, damping: 30 }}
-          className='fixed inset-0 z-50'
-        >
-          <ArticleDetail
-            article={selectedArticle}
-            feeds={feeds}
-            onClose={handleCloseDetail}
-            onToggleSave={handleToggleSave}
-            onNavigate={handleNavigateArticle}
-            canNavigate={getCanNavigate()}
-          />
-        </motion.div>
-      </AnimatePresence>
-    );
-  }
 
   return (
     <main
@@ -463,6 +498,30 @@ export default function Home() {
       <div className='z-20 relative'>
         <BottomNav activeTab={activeTab} onTabChange={handleTabChange} />
       </div>
+
+      <AnimatePresence initial={false} custom={articleDirection} mode='wait'>
+        {selectedArticle && (
+          <motion.div
+            key={selectedArticle.id}
+            custom={articleDirection}
+            variants={detailVariants}
+            initial='enter'
+            animate='center'
+            exit='exit'
+            transition={{ type: 'spring', stiffness: 340, damping: 34 }}
+            className='fixed inset-0 z-50'
+          >
+            <ArticleDetail
+              article={selectedArticle}
+              feeds={feeds}
+              onClose={handleCloseDetail}
+              onToggleSave={handleToggleSave}
+              onNavigate={handleNavigateArticle}
+              canNavigate={getCanNavigate()}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
     </main>
   );
 }

@@ -317,16 +317,14 @@ export function ArticleDetail({
       onTouchEnd={handleTouchEnd}
     >
       <div
-        className='absolute top-0 left-0 right-0 z-10 pointer-events-none'
-        style={{ paddingTop: 'var(--safe-area-inset-top)' }}
+        className='absolute left-0 right-0 z-30 pointer-events-none h-0.5 bg-zinc-900/90'
+        style={{ top: 'var(--safe-area-inset-top)' }}
       >
-        <div className='h-0.5 bg-zinc-900/90'>
-          <div
-            ref={progressFillRef}
-            className='h-full bg-blue-500 origin-left will-change-transform'
-            style={{ transform: 'scaleX(0)' }}
-          />
-        </div>
+        <div
+          ref={progressFillRef}
+          className='h-full bg-blue-500 origin-left will-change-transform'
+          style={{ transform: 'scaleX(0)' }}
+        />
       </div>
 
       <div
@@ -390,7 +388,7 @@ export function ArticleDetail({
       </div>
 
       {/* Footer */}
-      <div className='border-t border-zinc-800/50 px-4 pt-4 pb-4 flex gap-3 shrink-0'>
+      <div className='border-t border-zinc-800/50 px-4 pt-4 pb-0 -mb-4 flex gap-3 shrink-0'>
         <button
           onClick={() => onToggleSave(article.id)}
           className={`flex-1 flex items-center justify-center gap-2 px-4 py-3 rounded-2xl border transition-colors font-medium ${article.saved ? 'bg-blue-500/10 border-blue-500/20 text-blue-500' : 'bg-[#111] border-zinc-800 text-zinc-300 active:bg-zinc-800'}`}

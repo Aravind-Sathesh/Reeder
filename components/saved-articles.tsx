@@ -7,6 +7,7 @@ import { useState, useRef } from 'react';
 import { FeedIcon } from '@/components/feed-icon';
 import { decodeHtml } from '@/lib/decode-html';
 import { FilterModal } from '@/components/filter-modal';
+import { ArticleSkeletonCard } from '@/components/article-skeleton-card';
 
 const GeminiIcon = ({ className }: { className?: string }) => (
   <img
@@ -156,11 +157,15 @@ export function SavedArticles({
       </div>
 
       {/* Content */}
-      <div className='flex-1 overflow-y-auto px-4 py-2 pb-32'>
+      <div
+        data-pull-refresh-scroll='true'
+        className='flex-1 overflow-y-auto px-4 py-2 pb-32'
+      >
         {isLoading && sortedArticles.length === 0 ? (
-          <div className='flex flex-col items-center justify-center h-full text-zinc-500'>
-            <BookmarkCheck className='w-12 h-12 mb-3 opacity-30' />
-            <p className='font-medium'>Loading saved articles...</p>
+          <div className='space-y-4 pb-4'>
+            {[1, 0.7, 0.45].map((opacity, index) => (
+              <ArticleSkeletonCard key={index} opacity={opacity} />
+            ))}
           </div>
         ) : sortedArticles.length === 0 ? (
           <div className='flex flex-col items-center justify-center h-full text-zinc-500'>

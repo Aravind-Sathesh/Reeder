@@ -5,6 +5,7 @@ import { formatDistanceToNow } from 'date-fns';
 import { Bookmark, BookmarkCheck, SlidersHorizontal } from 'lucide-react';
 import { FeedIcon } from '@/components/feed-icon';
 import { FilterModal } from '@/components/filter-modal';
+import { ArticleSkeletonCard } from '@/components/article-skeleton-card';
 import { useRef, useState } from 'react';
 import { decodeHtml } from '@/lib/decode-html';
 
@@ -127,10 +128,15 @@ export function FeedList({
           onProcessedFilterChange={onProcessedFilterChange}
         />
       </div>
-      <div className='flex-1 overflow-y-auto space-y-4 px-4 py-2 pb-32'>
+      <div
+        data-pull-refresh-scroll='true'
+        className='flex-1 overflow-y-auto space-y-4 px-4 py-2 pb-32'
+      >
         {isLoading && sortedArticles.length === 0 ? (
-          <div className='flex items-center justify-center h-full text-zinc-500'>
-            <p>Loading articles...</p>
+          <div className='space-y-4 pb-4'>
+            {[1, 0.7, 0.45].map((opacity, index) => (
+              <ArticleSkeletonCard key={index} opacity={opacity} />
+            ))}
           </div>
         ) : sortedArticles.length === 0 ? (
           <div className='flex items-center justify-center h-full text-zinc-500'>

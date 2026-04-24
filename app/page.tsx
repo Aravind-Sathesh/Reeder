@@ -385,29 +385,6 @@ export default function Home() {
         </div>
       )}
 
-      {/* Header */}
-      {activeTab !== 'manage' && (
-        <header className='px-5 pt-4 pb-4 shrink-0 z-10'>
-          {activeTab === 'feed' && (
-            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-              <h1 className='text-3xl font-bold tracking-tight'>Feed</h1>
-              <p className='text-sm text-zinc-500 mt-1'>
-                {articles.filter((a) => !a.read).length} unread •{' '}
-                {articles.length} total
-              </p>
-            </motion.div>
-          )}
-          {activeTab === 'saved' && (
-            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-              <h1 className='text-3xl font-bold tracking-tight'>Saved</h1>
-              <p className='text-sm text-zinc-500 mt-1'>
-                {articles.filter((a) => a.saved).length} saved articles
-              </p>
-            </motion.div>
-          )}
-        </header>
-      )}
-
       {/* Content with bottom padding for floating nav */}
       <div className='flex-1 overflow-hidden relative'>
         <AnimatePresence initial={false} custom={direction} mode='popLayout'>

@@ -13,7 +13,7 @@ export function BottomNav({ activeTab, onTabChange }: BottomNavProps) {
   const tabs: { id: Tab; label: string; icon: typeof Home }[] = [
     { id: 'feed', label: 'Feed', icon: Home },
     { id: 'saved', label: 'Saved', icon: Bookmark },
-    { id: 'manage', label: 'Manage', icon: Settings },
+    { id: 'manage', label: 'Settings', icon: Settings },
   ];
 
   return (
@@ -25,7 +25,7 @@ export function BottomNav({ activeTab, onTabChange }: BottomNavProps) {
             <button
               key={id}
               onClick={() => onTabChange(id)}
-              className='flex flex-col items-center justify-center gap-1 py-2 w-[64px] rounded-full transition-all cursor-pointer'
+              className='flex flex-col items-center justify-center gap-1 py-2 w-16 rounded-full transition-all cursor-pointer'
             >
               <Icon
                 size={20}

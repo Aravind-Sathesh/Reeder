@@ -58,6 +58,7 @@ export function FeedList({
   const startPos = useRef<{ x: number; y: number } | null>(null);
   const isLongPressTriggered = useRef(false);
   const hasActiveFilters = readFilter !== 'all' || processedFilter !== 'all';
+  const unreadCount = articles.filter((article) => !article.read).length;
 
   const startPress = (articleId: string, x: number, y: number) => {
     isLongPressTriggered.current = false;
@@ -89,8 +90,17 @@ export function FeedList({
     startPos.current = null;
   };
   return (
-    <div className='flex flex-col h-full' style={{ paddingTop: 'var(--safe-area-inset-top)' }}>
-      <div className='px-4 pt-3 pb-2 shrink-0'>
+    <div
+      className='flex flex-col h-full'
+      style={{ paddingTop: 'var(--safe-area-inset-top)' }}
+    >
+      <div className='px-5 pt-4 pb-3 shrink-0'>
+        <div className='mb-3'>
+          <h1 className='text-3xl font-bold tracking-tight'>Feed</h1>
+          <p className='text-sm text-zinc-500 mt-1'>
+            {unreadCount} unread • {articles.length} total
+          </p>
+        </div>
         <div className='flex items-center gap-2'>
           <input
             type='text'
@@ -101,7 +111,7 @@ export function FeedList({
           />
           <button
             onClick={() => setIsFilterOpen(true)}
-            className={`px-[14px] py-[14px] rounded-xl text-sm font-medium transition-colors ${hasActiveFilters ? 'bg-blue-500 text-white' : 'bg-[#0a0a0a] border border-zinc-800/50 text-zinc-400'}`}
+            className={`px-3.5 py-3.5 rounded-xl text-sm font-medium transition-colors ${hasActiveFilters ? 'bg-blue-500 text-white' : 'bg-[#0a0a0a] border border-zinc-800/50 text-zinc-400'}`}
             aria-label='Filters'
           >
             <SlidersHorizontal className='w-4 h-4' />

@@ -57,12 +57,15 @@ export function ManageFeeds({
   };
 
   return (
-    <div className='flex flex-col h-full' style={{ paddingTop: 'var(--safe-area-inset-top)' }}>
+    <div
+      className='flex flex-col h-full'
+      style={{ paddingTop: 'var(--safe-area-inset-top)' }}
+    >
       {/* Controls and Header */}
       <div className='px-5 pt-4 pb-3 shrink-0'>
         <div className='flex items-start justify-between gap-2 mb-3'>
           <div>
-            <h1 className='text-3xl font-bold tracking-tight'>Feeds</h1>
+            <h1 className='text-3xl font-bold tracking-tight'>Settings</h1>
             <p className='text-sm text-zinc-500 mt-1'>
               Manage {feeds.length} feed{feeds.length !== 1 ? 's' : ''}
             </p>

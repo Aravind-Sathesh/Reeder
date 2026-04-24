@@ -12,7 +12,7 @@ import {
   ChevronRight,
   Type,
 } from 'lucide-react';
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import { FeedIcon } from '@/components/feed-icon';
 import { decodeHtml } from '@/lib/decode-html';
 
@@ -27,6 +27,22 @@ interface ArticleDetailProps {
 
 type FontFamily = 'serif' | 'sans' | 'mono';
 type FontSize = 'sm' | 'base' | 'lg' | 'xl' | '2xl';
+type LineHeight = 'normal' | 'relaxed' | 'loose';
+
+const READABILITY_STORAGE_KEY = 'reeder.readability.settings';
+
+const isFontFamily = (value: unknown): value is FontFamily =>
+  value === 'serif' || value === 'sans' || value === 'mono';
+
+const isFontSize = (value: unknown): value is FontSize =>
+  value === 'sm' ||
+  value === 'base' ||
+  value === 'lg' ||
+  value === 'xl' ||
+  value === '2xl';
+
+const isLineHeight = (value: unknown): value is LineHeight =>
+  value === 'normal' || value === 'relaxed' || value === 'loose';
 
 export function ArticleDetail({
   article,
@@ -39,12 +55,73 @@ export function ArticleDetail({
   const feed = feeds.find((f) => f.id === article.feedId);
   const [fontFamily, setFontFamily] = useState<FontFamily>('sans');
   const [fontSize, setFontSize] = useState<FontSize>('base');
-  const [lineHeight, setLineHeight] = useState<'normal' | 'relaxed' | 'loose'>(
-    'relaxed',
-  );
+  const [lineHeight, setLineHeight] = useState<LineHeight>('relaxed');
+  const [isReadabilityHydrated, setIsReadabilityHydrated] = useState(false);
+  const [readProgress, setReadProgress] = useState(0);
   const [showReadabilityModal, setShowReadabilityModal] = useState(false);
   const [touchStart, setTouchStart] = useState<number | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const saved = window.localStorage.getItem(READABILITY_STORAGE_KEY);
+    if (!saved) {
+      setIsReadabilityHydrated(true);
+      return;
+    }
+
+    try {
+      const parsed = JSON.parse(saved) as Partial<{
+        fontFamily: FontFamily;
+        fontSize: FontSize;
+        lineHeight: LineHeight;
+      }>;
+
+      if (isFontFamily(parsed.fontFamily)) setFontFamily(parsed.fontFamily);
+      if (isFontSize(parsed.fontSize)) setFontSize(parsed.fontSize);
+      if (isLineHeight(parsed.lineHeight)) setLineHeight(parsed.lineHeight);
+    } catch {
+      window.localStorage.removeItem(READABILITY_STORAGE_KEY);
+    } finally {
+      setIsReadabilityHydrated(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !isReadabilityHydrated) return;
+
+    window.localStorage.setItem(
+      READABILITY_STORAGE_KEY,
+      JSON.stringify({ fontFamily, fontSize, lineHeight }),
+    );
+  }, [fontFamily, fontSize, lineHeight, isReadabilityHydrated]);
+
+  const updateReadProgress = useCallback(() => {
+    const contentEl = contentRef.current;
+    if (!contentEl) return;
+
+    const maxScroll = contentEl.scrollHeight - contentEl.clientHeight;
+    if (maxScroll <= 0) {
+      setReadProgress(0);
+      return;
+    }
+
+    const progress = (contentEl.scrollTop / maxScroll) * 100;
+    setReadProgress(Math.min(100, Math.max(0, progress)));
+  }, []);
+
+  useEffect(() => {
+    const raf = requestAnimationFrame(updateReadProgress);
+
+    const handleResize = () => updateReadProgress();
+    window.addEventListener('resize', handleResize);
+
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [article.id, fontFamily, fontSize, lineHeight, updateReadProgress]);
 
   const fontFamilyClass = {
     serif: 'font-serif',
@@ -180,7 +257,7 @@ export function ArticleDetail({
                 >
                   {currentList.map((item, i) => (
                     <li key={i} className='flex gap-3 text-zinc-300'>
-                      <span className='text-zinc-500 mt-1.5 flex-shrink-0 text-[10px]'>
+                      <span className='text-zinc-500 mt-1.5 shrink-0 text-[10px]'>
                         ●
                       </span>
                       <span className='flex-1 leading-relaxed'>
@@ -236,59 +313,81 @@ export function ArticleDetail({
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}
     >
-      {/* Header */}
-      <header className='px-4 pt-[calc(1rem+var(--safe-area-inset-top))] pb-4 flex-shrink-0'>
-        <div className='flex items-center justify-between gap-3 mb-4'>
-          <button
-            onClick={onClose}
-            className='p-2 rounded-xl active:bg-zinc-900 transition-colors'
-          >
-            <ChevronLeft className='w-6 h-6 text-zinc-400' />
-          </button>
-          <div className='flex-1 min-w-0'>
-            <div className='text-xs text-zinc-500 flex items-center gap-1.5'>
-              <FeedIcon
-                icon={feed?.icon}
-                title={feed?.title}
-                className='w-4 h-4'
-              />
-              <span>{feed?.title}</span>
-              <span>•</span>
-              <span>
-                {formatDistanceToNow(new Date(article.publishedAt), {
-                  addSuffix: true,
-                })}
-              </span>
+      <div
+        className='absolute top-0 left-0 right-0 z-10 pointer-events-none'
+        style={{ paddingTop: 'var(--safe-area-inset-top)' }}
+      >
+        <div className='h-0.5 bg-zinc-900/90'>
+          <div
+            className='h-full bg-blue-500 transition-[width] duration-150 ease-out'
+            style={{ width: `${readProgress}%` }}
+          />
+        </div>
+      </div>
+
+      <div
+        ref={contentRef}
+        onScroll={updateReadProgress}
+        className='flex-1 overflow-y-auto w-full'
+      >
+        {/* Header */}
+        <header className='pb-4'>
+          <div className='sticky top-0 z-20 -mx-4 px-4 pt-[max(0.75rem,var(--safe-area-inset-top))] pb-3 bg-black/95 backdrop-blur-xl border-b border-zinc-900/70'>
+            <div className='flex items-center justify-between gap-3'>
+              <button
+                onClick={onClose}
+                className='p-2 rounded-xl active:bg-zinc-900 transition-colors'
+              >
+                <ChevronLeft className='w-6 h-6 text-zinc-400' />
+              </button>
+              <div className='flex-1 min-w-0'>
+                <div className='text-xs text-zinc-500 flex items-center gap-1.5'>
+                  <FeedIcon
+                    icon={feed?.icon}
+                    title={feed?.title}
+                    className='w-4 h-4'
+                  />
+                  <span>{feed?.title}</span>
+                  <span>•</span>
+                  <span>
+                    {formatDistanceToNow(new Date(article.publishedAt), {
+                      addSuffix: true,
+                    })}
+                  </span>
+                </div>
+              </div>
+              <button
+                onClick={() => setShowReadabilityModal(true)}
+                className='p-2 rounded-xl active:bg-zinc-900 transition-colors'
+              >
+                <Type className='w-5 h-5 text-zinc-400' />
+              </button>
             </div>
           </div>
-          <button
-            onClick={() => setShowReadabilityModal(true)}
-            className='p-2 rounded-xl active:bg-zinc-900 transition-colors'
-          >
-            <Type className='w-5 h-5 text-zinc-400' />
-          </button>
-        </div>
-        <h1 className='font-bold text-2xl text-white tracking-tight'>
-          {decodeHtml(article.title)}
-        </h1>
-        {article.author && (
-          <p className='text-sm text-zinc-500 mt-2'>
-            By {decodeHtml(article.author)}
-          </p>
-        )}
-      </header>
+          <div className='px-4 pt-4'>
+            <h1 className='font-bold text-2xl text-white tracking-tight'>
+              {decodeHtml(article.title)}
+            </h1>
+            {article.author && (
+              <p className='text-sm text-zinc-500 mt-2'>
+                By {decodeHtml(article.author)}
+              </p>
+            )}
+          </div>
+        </header>
 
-      {/* Content */}
-      <div ref={contentRef} className='flex-1 overflow-y-auto px-5 py-6 w-full'>
-        <div
-          className={`${fontFamilyClass} ${fontSizeClass} ${lineHeightClass} text-zinc-300`}
-        >
-          {renderContent(article.content || article.description || '')}
+        {/* Content */}
+        <div className='px-5 py-6 w-full'>
+          <div
+            className={`${fontFamilyClass} ${fontSizeClass} ${lineHeightClass} text-zinc-300`}
+          >
+            {renderContent(article.content || article.description || '')}
+          </div>
         </div>
       </div>
 
       {/* Footer */}
-      <div className='border-t border-zinc-800/50 px-4 pt-4 pb-[calc(1rem+var(--safe-area-inset-bottom))] flex gap-3 flex-shrink-0'>
+      <div className='border-t border-zinc-800/50 px-4 pt-4 pb-[max(0.75rem,var(--safe-area-inset-bottom))] flex gap-3 shrink-0'>
         <button
           onClick={() => onToggleSave(article.id)}
           className={`flex-1 flex items-center justify-center gap-2 px-4 py-3 rounded-2xl border transition-colors font-medium ${article.saved ? 'bg-blue-500/10 border-blue-500/20 text-blue-500' : 'bg-[#111] border-zinc-800 text-zinc-300 active:bg-zinc-800'}`}

@@ -101,9 +101,18 @@ export function SavedArticles({
     processedFilter !== 'all';
 
   return (
-    <div className='flex flex-col h-full' style={{ paddingTop: 'var(--safe-area-inset-top)' }}>
-      {/* Controls */}
-      <div className='px-4 py-3 shrink-0'>
+    <div
+      className='flex flex-col h-full'
+      style={{ paddingTop: 'var(--safe-area-inset-top)' }}
+    >
+      {/* Header and controls */}
+      <div className='px-5 pt-4 pb-3 shrink-0'>
+        <div className='mb-3'>
+          <h1 className='text-3xl font-bold tracking-tight'>Saved</h1>
+          <p className='text-sm text-zinc-500 mt-1'>
+            {articles.length} saved articles
+          </p>
+        </div>
         <div className='flex items-center gap-2 mb-3'>
           <input
             type='text'

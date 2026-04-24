@@ -33,7 +33,7 @@ const detailVariants = {
   enter: (direction: number) =>
     direction === 0
       ? { y: 28, opacity: 0, scale: 0.985 }
-      : { x: direction > 0 ? 36 : -36, opacity: 0, scale: 0.995 },
+      : { x: direction > 0 ? '100%' : '-100%', opacity: 1, scale: 1 },
   center: {
     x: 0,
     y: 0,
@@ -43,7 +43,7 @@ const detailVariants = {
   exit: (direction: number) =>
     direction === 0
       ? { y: 20, opacity: 0, scale: 0.985 }
-      : { x: direction > 0 ? -24 : 24, opacity: 0, scale: 0.995 },
+      : { x: direction > 0 ? '-100%' : '100%', opacity: 1, scale: 1 },
 };
 
 export default function Home() {
@@ -268,12 +268,21 @@ export default function Home() {
 
     if (shouldTriggerRefresh) {
       setIsRefreshing(true);
-      supabase.functions.invoke('process-feeds').finally(() => {
-        fetchArticles().finally(() => {
-          setIsRefreshing(false);
-          setPullProgress(0);
+      supabase.functions
+        .invoke('process-feeds')
+        .then(({ data, error }) => {
+          if (error) {
+            console.error('process-feeds failed', error);
+            return;
+          }
+          console.log('process-feeds response', data);
+        })
+        .finally(() => {
+          fetchArticles().finally(() => {
+            setIsRefreshing(false);
+            setPullProgress(0);
+          });
         });
-      });
     } else {
       setPullProgress(0);
     }
@@ -499,7 +508,7 @@ export default function Home() {
         <BottomNav activeTab={activeTab} onTabChange={handleTabChange} />
       </div>
 
-      <AnimatePresence initial={false} custom={articleDirection} mode='wait'>
+      <AnimatePresence initial={false} custom={articleDirection} mode='sync'>
         {selectedArticle && (
           <motion.div
             key={selectedArticle.id}

@@ -9,6 +9,11 @@ import { GoogleGenerativeAI } from "npm:@google/generative-ai@0.2.1";
 const MAX_REDIRECT_HOPS = 2;
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+const CORS_HEADERS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
 
 const GEMINI_KEYS = [
   Deno.env.get("GEMINI_API_KEY"),
@@ -234,6 +239,23 @@ async function fetchAndExtractText(
 
 // ─── Main handler ─────────────────────────────────────────────────────────────
 serve(async (req) => {
+  const requestId = crypto.randomUUID();
+
+  if (req.method === "OPTIONS") {
+    console.log(`[${requestId}] OPTIONS preflight received.`);
+    return new Response("ok", { headers: CORS_HEADERS });
+  }
+
+  if (req.method !== "POST") {
+    console.warn(`[${requestId}] Method not allowed: ${req.method}`);
+    return new Response(JSON.stringify({ error: "Method not allowed", requestId }), {
+      status: 405,
+      headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
+    });
+  }
+
+  console.log(`[${requestId}] process-feeds started.`);
+
   const rotator = new GeminiKeyRotator();
   let newCount = 0;
   let enrichedCount = 0;
@@ -348,17 +370,18 @@ serve(async (req) => {
       }
     }
 
-    console.log(`Done. New articles: ${newCount}, Enriched existing: ${enrichedCount}`);
+    console.log(`[${requestId}] Done. New articles: ${newCount}, Enriched existing: ${enrichedCount}`);
 
     return new Response(
-      JSON.stringify({ success: true, newCount, enrichedCount }),
-      { headers: { "Content-Type": "application/json" } }
+      JSON.stringify({ success: true, newCount, enrichedCount, requestId }),
+      { headers: { ...CORS_HEADERS, "Content-Type": "application/json" } }
     );
   } catch (error: any) {
-    console.error("Function Error:", error);
-    return new Response(JSON.stringify({ error: error.message }), {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`[${requestId}] Function Error:`, error);
+    return new Response(JSON.stringify({ error: message, requestId }), {
       status: 500,
-      headers: { "Content-Type": "application/json" },
+      headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
     });
   }
 });

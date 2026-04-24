@@ -332,7 +332,7 @@ export function ArticleDetail({
         onScroll={updateReadProgress}
         className='flex-1 overflow-y-auto overflow-x-hidden w-full'
       >
-        <div className='sticky top-0 z-20 px-4 pt-[max(0.75rem,var(--safe-area-inset-top))] pb-3 bg-black/95 backdrop-blur-xl border-b border-zinc-900/70'>
+        <div className='sticky top-0 z-20 px-4 py-3 bg-black/95 backdrop-blur-xl border-b border-zinc-900/70'>
           <div className='flex items-center justify-between gap-3'>
             <button
               onClick={onClose}
@@ -341,19 +341,13 @@ export function ArticleDetail({
               <ChevronLeft className='w-6 h-6 text-zinc-400' />
             </button>
             <div className='flex-1 min-w-0'>
-              <div className='text-xs text-zinc-500 flex items-center gap-1.5'>
+              <div className='text-md text-zinc-300 flex items-center gap-1.5'>
                 <FeedIcon
                   icon={feed?.icon}
                   title={feed?.title}
-                  className='w-4 h-4 shrink-0'
+                  className='w-6 h-6 shrink-0'
                 />
                 <span className='truncate'>{feed?.title}</span>
-                <span className='shrink-0'>•</span>
-                <span className='truncate'>
-                  {formatDistanceToNow(new Date(article.publishedAt), {
-                    addSuffix: true,
-                  })}
-                </span>
               </div>
             </div>
             <button
@@ -388,7 +382,7 @@ export function ArticleDetail({
       </div>
 
       {/* Footer */}
-      <div className='border-t border-zinc-800/50 px-4 pt-4 pb-0 -mb-4 flex gap-3 shrink-0'>
+      <div className='border-t border-zinc-800/50 px-4 pt-4 pb-0 mb-0 flex gap-3 shrink-0'>
         <button
           onClick={() => onToggleSave(article.id)}
           className={`flex-1 flex items-center justify-center gap-2 px-4 py-3 rounded-2xl border transition-colors font-medium ${article.saved ? 'bg-blue-500/10 border-blue-500/20 text-blue-500' : 'bg-[#111] border-zinc-800 text-zinc-300 active:bg-zinc-800'}`}

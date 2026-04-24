@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Article, Feed } from '@/lib/mock-data';
 import { supabase } from '@/lib/supabase';
 import { BottomNav } from '@/components/bottom-nav';
@@ -41,6 +41,7 @@ export default function Home() {
     useState<ProcessedFilter>('all');
   const [isLoadingArticles, setIsLoadingArticles] = useState(false);
   const [filtersHydrated, setFiltersHydrated] = useState(false);
+  const latestArticlesRequestRef = useRef(0);
 
   const fetchFeeds = async () => {
     const { data: feedsData } = await supabase.from('feeds').select('*');
@@ -58,6 +59,8 @@ export default function Home() {
   };
 
   const fetchArticles = async () => {
+    const requestId = latestArticlesRequestRef.current + 1;
+    latestArticlesRequestRef.current = requestId;
     setIsLoadingArticles(true);
     const cleanedQuery = debouncedQuery.replace(/[%_,]/g, ' ').trim();
     let articlesQuery = supabase
@@ -86,6 +89,10 @@ export default function Home() {
 
     try {
       const { data: articlesData, error } = await articlesQuery;
+      if (requestId !== latestArticlesRequestRef.current) {
+        return;
+      }
+
       if (error) {
         console.error('Failed to load articles', error);
         return;
@@ -109,7 +116,9 @@ export default function Home() {
         );
       }
     } finally {
-      setIsLoadingArticles(false);
+      if (requestId === latestArticlesRequestRef.current) {
+        setIsLoadingArticles(false);
+      }
     }
   };
 
@@ -160,10 +169,17 @@ export default function Home() {
   );
 
   const handleTabChange = (newTab: Tab) => {
+    if (newTab === activeTab) return;
+
     const tabs: Tab[] = ['feed', 'saved', 'manage'];
     const currentIdx = tabs.indexOf(activeTab);
     const newIdx = tabs.indexOf(newTab);
     setDirection(newIdx > currentIdx ? 1 : -1);
+
+    if (newTab === 'saved') {
+      setArticles([]);
+    }
+
     setActiveTab(newTab);
   };
 

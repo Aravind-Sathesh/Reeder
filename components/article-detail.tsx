@@ -57,10 +57,10 @@ export function ArticleDetail({
   const [fontSize, setFontSize] = useState<FontSize>('base');
   const [lineHeight, setLineHeight] = useState<LineHeight>('relaxed');
   const [isReadabilityHydrated, setIsReadabilityHydrated] = useState(false);
-  const [readProgress, setReadProgress] = useState(0);
   const [showReadabilityModal, setShowReadabilityModal] = useState(false);
   const [touchStart, setTouchStart] = useState<number | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const progressFillRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -102,13 +102,16 @@ export function ArticleDetail({
     if (!contentEl) return;
 
     const maxScroll = contentEl.scrollHeight - contentEl.clientHeight;
+    const progressEl = progressFillRef.current;
+    if (!progressEl) return;
+
     if (maxScroll <= 0) {
-      setReadProgress(0);
+      progressEl.style.transform = 'scaleX(0)';
       return;
     }
 
-    const progress = (contentEl.scrollTop / maxScroll) * 100;
-    setReadProgress(Math.min(100, Math.max(0, progress)));
+    const progress = Math.min(1, Math.max(0, contentEl.scrollTop / maxScroll));
+    progressEl.style.transform = `scaleX(${progress})`;
   }, []);
 
   useEffect(() => {
@@ -309,7 +312,7 @@ export function ArticleDetail({
 
   return (
     <div
-      className='absolute inset-0 bg-black z-50 flex flex-col overflow-hidden'
+      className='absolute inset-0 bg-black z-50 flex flex-col overflow-hidden overflow-x-hidden'
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}
     >
@@ -319,8 +322,9 @@ export function ArticleDetail({
       >
         <div className='h-0.5 bg-zinc-900/90'>
           <div
-            className='h-full bg-blue-500 transition-[width] duration-150 ease-out'
-            style={{ width: `${readProgress}%` }}
+            ref={progressFillRef}
+            className='h-full bg-blue-500 origin-left will-change-transform'
+            style={{ transform: 'scaleX(0)' }}
           />
         </div>
       </div>
@@ -328,58 +332,57 @@ export function ArticleDetail({
       <div
         ref={contentRef}
         onScroll={updateReadProgress}
-        className='flex-1 overflow-y-auto w-full'
+        className='flex-1 overflow-y-auto overflow-x-hidden w-full'
       >
-        {/* Header */}
-        <header className='pb-4'>
-          <div className='sticky top-0 z-20 -mx-4 px-4 pt-[max(0.75rem,var(--safe-area-inset-top))] pb-3 bg-black/95 backdrop-blur-xl border-b border-zinc-900/70'>
-            <div className='flex items-center justify-between gap-3'>
-              <button
-                onClick={onClose}
-                className='p-2 rounded-xl active:bg-zinc-900 transition-colors'
-              >
-                <ChevronLeft className='w-6 h-6 text-zinc-400' />
-              </button>
-              <div className='flex-1 min-w-0'>
-                <div className='text-xs text-zinc-500 flex items-center gap-1.5'>
-                  <FeedIcon
-                    icon={feed?.icon}
-                    title={feed?.title}
-                    className='w-4 h-4'
-                  />
-                  <span>{feed?.title}</span>
-                  <span>•</span>
-                  <span>
-                    {formatDistanceToNow(new Date(article.publishedAt), {
-                      addSuffix: true,
-                    })}
-                  </span>
-                </div>
+        <div className='sticky top-0 z-20 px-4 pt-[max(0.75rem,var(--safe-area-inset-top))] pb-3 bg-black/95 backdrop-blur-xl border-b border-zinc-900/70'>
+          <div className='flex items-center justify-between gap-3'>
+            <button
+              onClick={onClose}
+              className='p-2 rounded-xl active:bg-zinc-900 transition-colors'
+            >
+              <ChevronLeft className='w-6 h-6 text-zinc-400' />
+            </button>
+            <div className='flex-1 min-w-0'>
+              <div className='text-xs text-zinc-500 flex items-center gap-1.5'>
+                <FeedIcon
+                  icon={feed?.icon}
+                  title={feed?.title}
+                  className='w-4 h-4 shrink-0'
+                />
+                <span className='truncate'>{feed?.title}</span>
+                <span className='shrink-0'>•</span>
+                <span className='truncate'>
+                  {formatDistanceToNow(new Date(article.publishedAt), {
+                    addSuffix: true,
+                  })}
+                </span>
               </div>
-              <button
-                onClick={() => setShowReadabilityModal(true)}
-                className='p-2 rounded-xl active:bg-zinc-900 transition-colors'
-              >
-                <Type className='w-5 h-5 text-zinc-400' />
-              </button>
             </div>
+            <button
+              onClick={() => setShowReadabilityModal(true)}
+              className='p-2 rounded-xl active:bg-zinc-900 transition-colors'
+            >
+              <Type className='w-5 h-5 text-zinc-400' />
+            </button>
           </div>
-          <div className='px-4 pt-4'>
-            <h1 className='font-bold text-2xl text-white tracking-tight'>
-              {decodeHtml(article.title)}
-            </h1>
-            {article.author && (
-              <p className='text-sm text-zinc-500 mt-2'>
-                By {decodeHtml(article.author)}
-              </p>
-            )}
-          </div>
+        </div>
+
+        {/* Header */}
+        <header className='px-4 pt-4 pb-4'>
+          <h1 className='font-bold text-2xl text-white tracking-tight wrap-anywhere'>
+            {decodeHtml(article.title)}
+          </h1>
+          {article.author && (
+            <p className='text-sm text-zinc-500 mt-2 wrap-anywhere'>
+              By {decodeHtml(article.author)}
+            </p>
+          )}
         </header>
 
         {/* Content */}
-        <div className='px-5 py-6 w-full'>
+        <div className='px-5 py-6 w-full max-w-full overflow-x-hidden'>
           <div
-            className={`${fontFamilyClass} ${fontSizeClass} ${lineHeightClass} text-zinc-300`}
+            className={`${fontFamilyClass} ${fontSizeClass} ${lineHeightClass} text-zinc-300 wrap-anywhere max-w-full`}
           >
             {renderContent(article.content || article.description || '')}
           </div>
@@ -387,7 +390,7 @@ export function ArticleDetail({
       </div>
 
       {/* Footer */}
-      <div className='border-t border-zinc-800/50 px-4 pt-4 pb-[max(0.75rem,var(--safe-area-inset-bottom))] flex gap-3 shrink-0'>
+      <div className='border-t border-zinc-800/50 px-4 pt-4 pb-4 flex gap-3 shrink-0'>
         <button
           onClick={() => onToggleSave(article.id)}
           className={`flex-1 flex items-center justify-center gap-2 px-4 py-3 rounded-2xl border transition-colors font-medium ${article.saved ? 'bg-blue-500/10 border-blue-500/20 text-blue-500' : 'bg-[#111] border-zinc-800 text-zinc-300 active:bg-zinc-800'}`}
@@ -418,11 +421,11 @@ export function ArticleDetail({
       {/* Readability Modal */}
       {showReadabilityModal && (
         <div
-          className='fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-end'
+          className='fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4'
           onClick={() => setShowReadabilityModal(false)}
         >
           <div
-            className='w-full bg-[#111] border-t border-zinc-800 rounded-t-3xl space-y-4 p-6 pb-10'
+            className='w-full max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto bg-[#111] border border-zinc-800 rounded-3xl space-y-4 p-5'
             onClick={(e) => e.stopPropagation()}
           >
             <div className='flex items-center justify-between mb-4'>
@@ -445,7 +448,7 @@ export function ArticleDetail({
                   <button
                     key={font}
                     onClick={() => setFontFamily(font)}
-                    className={`flex-1 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors ${fontFamily === font ? 'bg-blue-500 text-white' : 'bg-[#1a1a1a] border border-zinc-800 text-zinc-300'}`}
+                    className={`flex-1 min-w-0 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors ${fontFamily === font ? 'bg-blue-500 text-white' : 'bg-[#1a1a1a] border border-zinc-800 text-zinc-300'}`}
                   >
                     {font === 'serif'
                       ? 'Serif'
@@ -466,7 +469,7 @@ export function ArticleDetail({
                     <button
                       key={size}
                       onClick={() => setFontSize(size)}
-                      className={`flex-1 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors ${fontSize === size ? 'bg-blue-500 text-white' : 'bg-[#1a1a1a] border border-zinc-800 text-zinc-300'}`}
+                      className={`flex-1 min-w-0 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors ${fontSize === size ? 'bg-blue-500 text-white' : 'bg-[#1a1a1a] border border-zinc-800 text-zinc-300'}`}
                     >
                       {size === 'sm'
                         ? 'S'
@@ -491,7 +494,7 @@ export function ArticleDetail({
                   <button
                     key={height}
                     onClick={() => setLineHeight(height)}
-                    className={`flex-1 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors capitalize ${lineHeight === height ? 'bg-blue-500 text-white' : 'bg-[#1a1a1a] border border-zinc-800 text-zinc-300'}`}
+                    className={`flex-1 min-w-0 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors capitalize ${lineHeight === height ? 'bg-blue-500 text-white' : 'bg-[#1a1a1a] border border-zinc-800 text-zinc-300'}`}
                   >
                     {height}
                   </button>

@@ -5,10 +5,18 @@ import Parser from "npm:rss-parser@3";
 import * as cheerio from "npm:cheerio@1.0.0-rc.12";
 import { GoogleGenerativeAI } from "npm:@google/generative-ai@0.2.1";
 
-// ─── Configuration ────────────────────────────────────────────────────────────
 const MAX_REDIRECT_HOPS = 2;
+const ENQUEUE_MAX_FEEDS_PER_INVOCATION = 5;
+const ENQUEUE_MAX_ITEMS_PER_FEED = 25;
+const QUEUE_HIGH_WATERMARK = 20;
+const MAX_RETRY_ATTEMPTS = 3;
+const RETRY_DELAY_MINUTES = 15;
+const STALE_IN_PROGRESS_MINUTES = 20;
+const DEFAULT_MODE = "enqueue_and_process";
+
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
@@ -21,91 +29,17 @@ const GEMINI_KEYS = [
   Deno.env.get("GEMINI_API_KEY_2"),
   Deno.env.get("GEMINI_API_KEY_3"),
 ].filter(Boolean);
-const GEMINI_MODEL = "gemini-2.5-flash";
+
+const GEMINI_MODELS = (
+  Deno.env.get("GEMINI_MODELS") || "gemini-2.5-flash,gemini-2.0-flash,gemini-1.5-flash"
+)
+  .split(",")
+  .map((name) => name.trim())
+  .filter(Boolean);
 const GEMINI_MIN_INTERVAL_MS = 60_000;
 
-// Serialize Gemini calls and enforce a 1-minute gap between requests.
-let lastGeminiCallAt = 0;
-let geminiQueue: Promise<void> = Promise.resolve();
-
-async function enqueueGemini<T>(task: () => Promise<T>): Promise<T> {
-  const run = async (): Promise<T> => {
-    const now = Date.now();
-    const waitMs = Math.max(0, lastGeminiCallAt + GEMINI_MIN_INTERVAL_MS - now);
-    if (waitMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-    }
-    lastGeminiCallAt = Date.now();
-    return task();
-  };
-
-  const queued = geminiQueue.then(run, run);
-  geminiQueue = queued.then(() => undefined, () => undefined);
-  return queued;
-}
-
-class GeminiKeyRotator {
-  private cursor = 0;
-  private exhausted = new Set<number>();
-
-  private next(): { key: string; index: number } | null {
-    const total = GEMINI_KEYS.length;
-    for (let i = 0; i < total; i++) {
-      const idx = (this.cursor + i) % total;
-      if (!this.exhausted.has(idx)) {
-        this.cursor = (idx + 1) % total;
-        return { key: GEMINI_KEYS[idx], index: idx };
-      }
-    }
-    return null;
-  }
-
-  async generateContent(prompt: string): Promise<string | null> {
-    if (GEMINI_KEYS.length === 0) {
-      console.error("No Gemini API keys configured.");
-      return null;
-    }
-
-    while (true) {
-      const entry = this.next();
-      if (!entry) {
-        console.error("All Gemini API keys are exhausted or rate-limited.");
-        return null;
-      }
-
-      const { key, index } = entry;
-      try {
-        const text = await enqueueGemini(async () => {
-          const genAI = new GoogleGenerativeAI(key);
-          const model = genAI.getGenerativeModel({ model: GEMINI_MODEL });
-          const result = await model.generateContent(prompt);
-          return result.response.text()?.replace(/—/g, "-");
-        });
-        console.log(`Gemini key #${index + 1} succeeded.`);
-        return text;
-      } catch (err: any) {
-        const status = err?.status ?? err?.statusCode ?? 0;
-        if (status === 429) {
-          console.warn(`Gemini key #${index + 1} hit rate limit (429). Rotating to next key.`);
-          this.exhausted.add(index);
-          continue;
-        }
-        throw err;
-      }
-    }
-  }
-}
-
-// ─── Supabase client ──────────────────────────────────────────────────────────
-const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
-const rssParser = new Parser();
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-function calculateReadingTime(text: string): number {
-  if (!text) return 1;
-  const words = text.trim().split(/\s+/).length;
-  return Math.ceil(words / 225);
-}
+const USER_AGENT =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
 const GEMINI_PROMPT = (rawText: string) => `
 You are a professional editorial assistant. Extract and rewrite the core article content from the raw website text below.
@@ -121,8 +55,67 @@ Raw Text:
 ${rawText.substring(0, 30000)}
 `.trim();
 
-const USER_AGENT =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+type InvocationMode = "enqueue_and_process" | "enqueue_only" | "process_only";
+
+let lastGeminiCallAt = 0;
+let geminiQueue: Promise<void> = Promise.resolve();
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
+const rssParser = new Parser();
+
+function toErrorInfo(error: unknown) {
+  if (error instanceof Error) {
+    return {
+      name: error.name,
+      message: error.message,
+      stack: error.stack,
+    };
+  }
+
+  if (typeof error === "object" && error !== null) {
+    try {
+      return JSON.parse(JSON.stringify(error));
+    } catch {
+      return { message: String(error) };
+    }
+  }
+
+  return { message: String(error) };
+}
+
+function log(
+  level: "info" | "warn" | "error",
+  requestId: string,
+  event: string,
+  details: Record<string, unknown> = {},
+) {
+  const payload = {
+    level,
+    requestId,
+    event,
+    timestamp: new Date().toISOString(),
+    ...details,
+  };
+
+  const line = JSON.stringify(payload);
+  if (level === "error") {
+    console.error(line);
+    return;
+  }
+
+  if (level === "warn") {
+    console.warn(line);
+    return;
+  }
+
+  console.log(line);
+}
+
+function calculateReadingTime(text: string): number {
+  if (!text) return 1;
+  const words = text.trim().split(/\s+/).length;
+  return Math.ceil(words / 225);
+}
 
 function normalizeUrl(value: string): string {
   try {
@@ -141,6 +134,7 @@ function resolveCandidateUrl(candidate: string | undefined, baseUrl: string): st
   if (!candidate) return null;
   const cleaned = candidate.replace(/^['"]|['"]$/g, "").trim();
   if (!cleaned) return null;
+
   try {
     const resolved = new URL(cleaned, baseUrl);
     if (!resolved.protocol.startsWith("http")) return null;
@@ -186,6 +180,7 @@ function extractReadableText($: cheerio.CheerioAPI): string {
 
 function isLikelyRedirectPage(text: string): boolean {
   if (text.length > 400) return false;
+
   const compact = text.toLowerCase();
   return (
     compact.includes("redirect") ||
@@ -195,8 +190,130 @@ function isLikelyRedirectPage(text: string): boolean {
   );
 }
 
-// Fetch a URL and extract readable body text using Cheerio
+function shuffle<T>(list: T[]): T[] {
+  const copy = [...list];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const temp = copy[i];
+    copy[i] = copy[j];
+    copy[j] = temp;
+  }
+  return copy;
+}
+
+async function enqueueGemini<T>(task: () => Promise<T>): Promise<T> {
+  const run = async (): Promise<T> => {
+    const now = Date.now();
+    const waitMs = Math.max(0, lastGeminiCallAt + GEMINI_MIN_INTERVAL_MS - now);
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+
+    lastGeminiCallAt = Date.now();
+    return task();
+  };
+
+  const queued = geminiQueue.then(run, run);
+  geminiQueue = queued.then(() => undefined, () => undefined);
+  return queued;
+}
+
+class GeminiKeyRotator {
+  private cursor = 0;
+  private exhausted = new Set<number>();
+
+  private next(): { key: string; index: number } | null {
+    const total = GEMINI_KEYS.length;
+    for (let i = 0; i < total; i++) {
+      const idx = (this.cursor + i) % total;
+      if (!this.exhausted.has(idx)) {
+        this.cursor = (idx + 1) % total;
+        return { key: GEMINI_KEYS[idx], index: idx };
+      }
+    }
+    return null;
+  }
+
+  async generateContent(requestId: string, prompt: string): Promise<string | null> {
+    if (GEMINI_KEYS.length === 0) {
+      log("error", requestId, "gemini.keys_missing");
+      return null;
+    }
+
+    if (GEMINI_MODELS.length === 0) {
+      log("error", requestId, "gemini.models_missing");
+      return null;
+    }
+
+    while (true) {
+      const entry = this.next();
+      if (!entry) {
+        log("error", requestId, "gemini.keys_exhausted");
+        return null;
+      }
+
+      const { key, index } = entry;
+
+      for (const modelName of GEMINI_MODELS) {
+        try {
+          const text = await enqueueGemini(async () => {
+            const genAI = new GoogleGenerativeAI(key);
+            const model = genAI.getGenerativeModel({ model: modelName });
+            const result = await model.generateContent(prompt);
+            return result.response.text()?.replace(/[\u2013\u2014]/g, "-") || null;
+          });
+
+          log("info", requestId, "gemini.success", {
+            keyIndex: index + 1,
+            model: modelName,
+          });
+          return text;
+        } catch (error: unknown) {
+          const status = (error as any)?.status ?? (error as any)?.statusCode ?? 0;
+          const message = String((error as any)?.message || "").toLowerCase();
+
+          if (status === 429) {
+            log("warn", requestId, "gemini.rate_limited", {
+              keyIndex: index + 1,
+              model: modelName,
+            });
+            this.exhausted.add(index);
+            break;
+          }
+
+          if (status === 404 || message.includes("not found") || message.includes("unknown model")) {
+            log("warn", requestId, "gemini.model_unavailable", {
+              keyIndex: index + 1,
+              model: modelName,
+              error: toErrorInfo(error),
+            });
+            continue;
+          }
+
+          log("error", requestId, "gemini.failed", {
+            keyIndex: index + 1,
+            model: modelName,
+            error: toErrorInfo(error),
+          });
+          throw error;
+        }
+      }
+
+      if (this.exhausted.has(index)) {
+        continue;
+      }
+
+      log("error", requestId, "gemini.no_available_models_for_key", {
+        keyIndex: index + 1,
+        modelsTried: GEMINI_MODELS,
+      });
+      return null;
+    }
+  }
+}
+
 async function fetchAndExtractText(
+  requestId: string,
   url: string,
   hop = 0,
 ): Promise<{ text: string | null; finalUrl: string } | null> {
@@ -210,7 +327,7 @@ async function fetchAndExtractText(
     });
 
     if (!response.ok) {
-      console.warn(`HTTP ${response.status} for ${url}`);
+      log("warn", requestId, "fetch.http_error", { url, status: response.status });
       return null;
     }
 
@@ -224,164 +341,498 @@ async function fetchAndExtractText(
       normalizeUrl(redirectTarget) !== normalizeUrl(finalUrl) &&
       hop < MAX_REDIRECT_HOPS
     ) {
-      console.log(`[Redirect] ${finalUrl} -> ${redirectTarget}`);
-      return fetchAndExtractText(redirectTarget, hop + 1);
+      log("info", requestId, "fetch.redirect", { from: finalUrl, to: redirectTarget, hop });
+      return fetchAndExtractText(requestId, redirectTarget, hop + 1);
     }
 
     const text = extractReadableText($);
-
     return { text, finalUrl };
-  } catch (err) {
-    console.error(`Failed to fetch ${url}:`, err);
+  } catch (error: unknown) {
+    log("error", requestId, "fetch.failed", { url, error: toErrorInfo(error) });
     return null;
   }
 }
 
-// ─── Main handler ─────────────────────────────────────────────────────────────
+async function parseInvocationMode(req: Request, requestId: string): Promise<InvocationMode> {
+  try {
+    const body = await req.json();
+    const mode = body?.mode;
+
+    if (mode === "enqueue_only" || mode === "process_only" || mode === "enqueue_and_process") {
+      return mode;
+    }
+
+    return DEFAULT_MODE;
+  } catch (error: unknown) {
+    log("info", requestId, "request.body_not_json", { error: toErrorInfo(error) });
+    return DEFAULT_MODE;
+  }
+}
+
+async function recoverStaleInProgress(requestId: string): Promise<number> {
+  const staleBefore = new Date(
+    Date.now() - STALE_IN_PROGRESS_MINUTES * 60 * 1000,
+  ).toISOString();
+
+  const { data, error } = await supabase
+    .from("articles")
+    .update({
+      processing_status: "failed",
+      processing_next_retry_at: new Date().toISOString(),
+      last_error: `Recovered stale in_progress lock after ${STALE_IN_PROGRESS_MINUTES} minutes`,
+      processing_started_at: null,
+    })
+    .eq("processing_status", "in_progress")
+    .lt("processing_started_at", staleBefore)
+    .select("guid");
+
+  if (error) {
+    log("error", requestId, "queue.recover_stale_failed", { error: toErrorInfo(error) });
+    return 0;
+  }
+
+  const recovered = data?.length ?? 0;
+  if (recovered > 0) {
+    log("warn", requestId, "queue.recover_stale_success", { recovered });
+  }
+  return recovered;
+}
+
+async function getQueueDepth(requestId: string): Promise<number> {
+  const { count, error } = await supabase
+    .from("articles")
+    .select("guid", { head: true, count: "exact" })
+    .eq("is_processed", false)
+    .in("processing_status", ["pending", "failed", "in_progress"]);
+
+  if (error) {
+    log("error", requestId, "queue.depth_failed", { error: toErrorInfo(error) });
+    return 0;
+  }
+
+  return count ?? 0;
+}
+
+async function enqueueFromFeeds(requestId: string) {
+  const summary = {
+    scannedFeeds: 0,
+    queuedArticles: 0,
+    existingArticles: 0,
+    skippedWithoutGuid: 0,
+    feedErrors: 0,
+    insertErrors: 0,
+  };
+
+  const { data: feeds, error: feedsError } = await supabase
+    .from("feeds")
+    .select("id, title, url");
+
+  if (feedsError || !feeds) {
+    throw feedsError || new Error("Failed to load feeds");
+  }
+
+  const targetFeeds = shuffle(feeds).slice(0, ENQUEUE_MAX_FEEDS_PER_INVOCATION);
+
+  for (const feed of targetFeeds) {
+    summary.scannedFeeds += 1;
+    const feedLabel = feed.title || feed.url;
+    log("info", requestId, "enqueue.feed_start", { feed: feedLabel });
+
+    try {
+      const parsed = await rssParser.parseURL(feed.url);
+      const items = (parsed.items || []).slice(0, ENQUEUE_MAX_ITEMS_PER_FEED);
+
+      for (const item of items) {
+        const guid = item.guid || item.id || item.link;
+        if (!guid) {
+          summary.skippedWithoutGuid += 1;
+          continue;
+        }
+
+        const { data: existing, error: existingError } = await supabase
+          .from("articles")
+          .select("guid")
+          .eq("guid", guid)
+          .maybeSingle();
+
+        if (existingError) {
+          summary.insertErrors += 1;
+          log("error", requestId, "enqueue.lookup_failed", {
+            feed: feedLabel,
+            guid,
+            error: toErrorInfo(existingError),
+          });
+          continue;
+        }
+
+        if (existing) {
+          summary.existingArticles += 1;
+          continue;
+        }
+
+        const originalContent = item.contentSnippet || item.content || item.summary || "";
+        const { error: insertError } = await supabase.from("articles").insert({
+          feed_id: feed.id,
+          guid,
+          url: item.link || "",
+          title: item.title || "Untitled",
+          published_at: item.isoDate || new Date().toISOString(),
+          content_snippet: originalContent,
+          content_processed: originalContent,
+          is_processed: false,
+          estimated_reading_time: calculateReadingTime(originalContent),
+          processing_status: "pending",
+          processing_attempts: 0,
+          processing_next_retry_at: null,
+          processing_started_at: null,
+          processing_completed_at: null,
+          last_error: null,
+        });
+
+        if (insertError) {
+          const code = (insertError as any)?.code;
+          if (code === "23505") {
+            summary.existingArticles += 1;
+            continue;
+          }
+
+          summary.insertErrors += 1;
+          log("error", requestId, "enqueue.insert_failed", {
+            feed: feedLabel,
+            guid,
+            error: toErrorInfo(insertError),
+          });
+          continue;
+        }
+
+        summary.queuedArticles += 1;
+      }
+    } catch (error: unknown) {
+      summary.feedErrors += 1;
+      log("error", requestId, "enqueue.feed_failed", {
+        feed: feedLabel,
+        error: toErrorInfo(error),
+      });
+    }
+  }
+
+  return summary;
+}
+
+async function markArticleProcessingFailure(
+  requestId: string,
+  guid: string,
+  attempt: number,
+  reason: string,
+  permanent = false,
+) {
+  const shouldRetry = !permanent && attempt < MAX_RETRY_ATTEMPTS;
+  const retryAt = shouldRetry
+    ? new Date(Date.now() + RETRY_DELAY_MINUTES * 60 * 1000).toISOString()
+    : null;
+
+  const status = permanent || !shouldRetry ? "no_content" : "failed";
+  const { error } = await supabase
+    .from("articles")
+    .update({
+      is_processed: false,
+      processing_status: status,
+      processing_started_at: null,
+      processing_completed_at: shouldRetry ? null : new Date().toISOString(),
+      processing_next_retry_at: retryAt,
+      last_error: reason.slice(0, 1000),
+    })
+    .eq("guid", guid);
+
+  if (error) {
+    log("error", requestId, "queue.update_failed_status", {
+      guid,
+      reason,
+      error: toErrorInfo(error),
+    });
+    return;
+  }
+
+  log("warn", requestId, "queue.article_failed", {
+    guid,
+    attempt,
+    permanent,
+    shouldRetry,
+    retryAt,
+    reason,
+  });
+}
+
+async function markArticleProcessed(
+  requestId: string,
+  guid: string,
+  content: string,
+  finalUrl: string,
+) {
+  const { error } = await supabase
+    .from("articles")
+    .update({
+      content_processed: content,
+      is_processed: true,
+      estimated_reading_time: calculateReadingTime(content),
+      url: finalUrl,
+      processing_status: "processed",
+      processing_started_at: null,
+      processing_completed_at: new Date().toISOString(),
+      processing_next_retry_at: null,
+      last_error: null,
+    })
+    .eq("guid", guid);
+
+  if (error) {
+    log("error", requestId, "queue.update_processed_failed", {
+      guid,
+      error: toErrorInfo(error),
+    });
+    throw error;
+  }
+}
+
+async function processSingleQueuedArticle(requestId: string, rotator: GeminiKeyRotator) {
+  const { data: claimedRows, error: claimError } = await supabase.rpc(
+    "claim_next_article_for_processing",
+  );
+
+  if (claimError) {
+    throw claimError;
+  }
+
+  const claimed = Array.isArray(claimedRows) ? claimedRows[0] : null;
+  if (!claimed) {
+    log("info", requestId, "queue.empty");
+    return {
+      status: "empty",
+      guid: null,
+      attempt: 0,
+      message: "No queued article to process",
+    };
+  }
+
+  const guid = claimed.guid;
+  const attempt = claimed.attempt || 1;
+  const title = claimed.title || "Untitled";
+  const url = claimed.url || "";
+  const startedAt = Date.now();
+
+  log("info", requestId, "queue.claimed", {
+    guid,
+    attempt,
+    title,
+    url,
+  });
+
+  if (!url) {
+    await markArticleProcessingFailure(requestId, guid, attempt, "Missing article URL", true);
+    return {
+      status: "no_content",
+      guid,
+      attempt,
+      message: "Article has no URL",
+    };
+  }
+
+  const scraped = await fetchAndExtractText(requestId, url);
+  if (!scraped?.text) {
+    await markArticleProcessingFailure(
+      requestId,
+      guid,
+      attempt,
+      `Could not fetch readable content from ${url}`,
+    );
+    return {
+      status: "failed",
+      guid,
+      attempt,
+      message: "Readable content extraction failed",
+    };
+  }
+
+  if (isLikelyRedirectPage(scraped.text)) {
+    await markArticleProcessingFailure(
+      requestId,
+      guid,
+      attempt,
+      `Redirect-like content at ${scraped.finalUrl}`,
+    );
+    return {
+      status: "failed",
+      guid,
+      attempt,
+      message: "Redirect-like content detected",
+    };
+  }
+
+  let geminiResult: string | null = null;
+
+  try {
+    geminiResult = await rotator.generateContent(requestId, GEMINI_PROMPT(scraped.text));
+  } catch (error: unknown) {
+    const reason = `Gemini call failed: ${toErrorInfo(error).message || "unknown error"}`;
+    await markArticleProcessingFailure(
+      requestId,
+      guid,
+      attempt,
+      reason,
+    );
+    return {
+      status: "failed",
+      guid,
+      attempt,
+      message: reason,
+    };
+  }
+
+  if (!geminiResult) {
+    await markArticleProcessingFailure(requestId, guid, attempt, "Gemini returned empty result");
+    return {
+      status: "failed",
+      guid,
+      attempt,
+      message: "Gemini returned empty result",
+    };
+  }
+
+  if (geminiResult === "NO_CONTENT") {
+    await markArticleProcessingFailure(
+      requestId,
+      guid,
+      attempt,
+      "No article content available after extraction",
+      true,
+    );
+    return {
+      status: "no_content",
+      guid,
+      attempt,
+      message: "No extractable article content",
+    };
+  }
+
+  await markArticleProcessed(requestId, guid, geminiResult, scraped.finalUrl);
+
+  const durationMs = Date.now() - startedAt;
+  log("info", requestId, "queue.processed", {
+    guid,
+    attempt,
+    durationMs,
+    outputLength: geminiResult.length,
+  });
+
+  return {
+    status: "processed",
+    guid,
+    attempt,
+    durationMs,
+    message: "Article processed successfully",
+  };
+}
+
 serve(async (req) => {
   const requestId = crypto.randomUUID();
+  const startedAt = Date.now();
 
   if (req.method === "OPTIONS") {
-    console.log(`[${requestId}] OPTIONS preflight received.`);
     return new Response("ok", { headers: CORS_HEADERS });
   }
 
   if (req.method !== "POST") {
-    console.warn(`[${requestId}] Method not allowed: ${req.method}`);
     return new Response(JSON.stringify({ error: "Method not allowed", requestId }), {
       status: 405,
       headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
     });
   }
 
-  console.log(`[${requestId}] process-feeds started.`);
-
-  const rotator = new GeminiKeyRotator();
-  let newCount = 0;
-  let enrichedCount = 0;
+  const mode = await parseInvocationMode(req, requestId);
+  log("info", requestId, "function.start", { mode });
 
   try {
-    // ── PHASE 1: Pull fresh RSS items and insert new articles ─────────────────
-    const { data: feeds, error: feedsError } = await supabase.from("feeds").select("*");
-    if (feedsError || !feeds) throw feedsError;
+    const rotator = new GeminiKeyRotator();
+    const staleRecovered = await recoverStaleInProgress(requestId);
+    const queueDepthBefore = await getQueueDepth(requestId);
 
-    for (const feed of feeds) {
-      console.log(`[Phase 1] Parsing feed: ${feed.title ?? feed.url}`);
+    let enqueue = {
+      scannedFeeds: 0,
+      queuedArticles: 0,
+      existingArticles: 0,
+      skippedWithoutGuid: 0,
+      feedErrors: 0,
+      insertErrors: 0,
+      skippedByHighWatermark: false,
+    };
 
-      try {
-        const feedData = await rssParser.parseURL(feed.url);
-
-        for (const item of feedData.items ?? []) {
-          const guid = item.guid || item.id || item.link;
-          if (!guid) continue;
-
-          // Debounce: skip articles we already know about
-          const { data: existing } = await supabase
-            .from("articles")
-            .select("id, is_processed")
-            .eq("guid", guid)
-            .maybeSingle();
-
-          if (existing) continue; // Already in DB - handled by Phase 2
-
-          const originalContent =
-            item.contentSnippet || item.content || item.summary || "";
-
-          let finalContent = originalContent;
-          let isProcessed = false;
-          let resolvedUrl = item.link || "";
-
-          if (item.link) {
-            console.log(`  [Scrape] Fetching article for "${item.title}"...`);
-            const scraped = await fetchAndExtractText(item.link);
-            if (scraped?.finalUrl) {
-              resolvedUrl = scraped.finalUrl;
-            }
-            if (scraped?.text) {
-              if (isLikelyRedirectPage(scraped.text)) {
-                console.warn(`  [Scrape] Redirect-like content at ${resolvedUrl}`);
-              } else {
-                const geminiResult = await rotator.generateContent(
-                  GEMINI_PROMPT(scraped.text),
-                );
-                if (geminiResult && geminiResult !== "NO_CONTENT") {
-                  finalContent = geminiResult;
-                  isProcessed = true;
-                }
-              }
-            }
-          }
-
-          await supabase.from("articles").insert({
-            feed_id: feed.id,
-            guid,
-            url: resolvedUrl,
-            title: item.title || "Untitled",
-            published_at: item.isoDate || new Date().toISOString(),
-            content_snippet: originalContent,
-            content_processed: finalContent,
-            is_processed: isProcessed,
-            estimated_reading_time: calculateReadingTime(finalContent),
-          });
-
-          newCount++;
-        }
-      } catch (feedError) {
-        console.error(`Failed to parse RSS feed ${feed.url}:`, feedError);
+    if (mode === "enqueue_only" || mode === "enqueue_and_process") {
+      if (queueDepthBefore >= QUEUE_HIGH_WATERMARK && mode === "enqueue_and_process") {
+        enqueue.skippedByHighWatermark = true;
+        log("info", requestId, "enqueue.skipped_high_watermark", {
+          queueDepthBefore,
+          queueHighWatermark: QUEUE_HIGH_WATERMARK,
+        });
+      } else {
+        const enqueueSummary = await enqueueFromFeeds(requestId);
+        enqueue = { ...enqueue, ...enqueueSummary };
       }
     }
 
-    // ── PHASE 2: Background enrichment of existing unprocessed articles ───────
-    // This pass retries unprocessed articles with a fresh scrape.
-    const { data: unprocessed } = await supabase
-      .from("articles")
-      .select("id, url, content_snippet, title")
-      .eq("is_processed", false)
-      .not("url", "eq", "")
-      .order("published_at", { ascending: false })
-      .limit(10); // Process max 10 per invocation to stay within limits
+    let processed = {
+      status: "skipped",
+      guid: null,
+      attempt: 0,
+      message: "Processing skipped",
+    };
 
-    for (const article of unprocessed ?? []) {
-      console.log(`[Phase 2] Enriching existing article: "${article.title}"`);
-      const scraped = await fetchAndExtractText(article.url);
-
-      if (!scraped?.text) {
-        console.warn(`  Skipping - not enough extractable text at ${article.url}`);
-        continue;
-      }
-
-      if (isLikelyRedirectPage(scraped.text)) {
-        console.warn(`  Skipping - redirect-like content at ${scraped.finalUrl}`);
-        continue;
-      }
-
-      const geminiResult = await rotator.generateContent(
-        GEMINI_PROMPT(scraped.text),
-      );
-      if (geminiResult && geminiResult !== "NO_CONTENT") {
-        await supabase.from("articles").update({
-          content_processed: geminiResult,
-          is_processed: true,
-          estimated_reading_time: calculateReadingTime(geminiResult),
-          url: scraped.finalUrl,
-        }).eq("id", article.id);
-
-        enrichedCount++;
-      }
+    if (mode === "process_only" || mode === "enqueue_and_process") {
+      processed = await processSingleQueuedArticle(requestId, rotator);
     }
 
-    console.log(`[${requestId}] Done. New articles: ${newCount}, Enriched existing: ${enrichedCount}`);
+    const queueDepthAfter = await getQueueDepth(requestId);
+    const totalDurationMs = Date.now() - startedAt;
+
+    log("info", requestId, "function.done", {
+      mode,
+      queueDepthBefore,
+      queueDepthAfter,
+      staleRecovered,
+      enqueue,
+      processed,
+      totalDurationMs,
+    });
 
     return new Response(
-      JSON.stringify({ success: true, newCount, enrichedCount, requestId }),
-      { headers: { ...CORS_HEADERS, "Content-Type": "application/json" } }
+      JSON.stringify({
+        success: true,
+        requestId,
+        mode,
+        queueDepthBefore,
+        queueDepthAfter,
+        staleRecovered,
+        enqueue,
+        processed,
+        totalDurationMs,
+      }),
+      { headers: { ...CORS_HEADERS, "Content-Type": "application/json" } },
     );
-  } catch (error: any) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`[${requestId}] Function Error:`, error);
-    return new Response(JSON.stringify({ error: message, requestId }), {
-      status: 500,
-      headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
+  } catch (error: unknown) {
+    const totalDurationMs = Date.now() - startedAt;
+    log("error", requestId, "function.failed", {
+      totalDurationMs,
+      error: toErrorInfo(error),
     });
+
+    return new Response(
+      JSON.stringify({
+        success: false,
+        requestId,
+        error: error instanceof Error ? error.message : String(error),
+      }),
+      {
+        status: 500,
+        headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
+      },
+    );
   }
 });

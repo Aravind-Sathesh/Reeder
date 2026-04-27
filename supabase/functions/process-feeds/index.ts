@@ -5,6 +5,11 @@ import Parser from "npm:rss-parser@3";
 import * as cheerio from "npm:cheerio@1.0.0-rc.12";
 import { GoogleGenerativeAI } from "npm:@google/generative-ai@0.2.1";
 
+type InvocationMode = "enqueue_and_process" | "enqueue_only" | "process_only";
+type ArticleContentGenerator = {
+  generateContent(requestId: string, rawText: string): Promise<string | null>;
+};
+
 const MAX_REDIRECT_HOPS = 2;
 const ENQUEUE_MAX_FEEDS_PER_INVOCATION = 5;
 const ENQUEUE_MAX_ITEMS_PER_FEED = 25;
@@ -12,10 +17,18 @@ const QUEUE_HIGH_WATERMARK = 20;
 const MAX_RETRY_ATTEMPTS = 3;
 const RETRY_DELAY_MINUTES = 15;
 const STALE_IN_PROGRESS_MINUTES = 20;
-const DEFAULT_MODE = "enqueue_and_process";
+const CONFIGURED_DEFAULT_MODE = Deno.env.get("PROCESS_FEEDS_DEFAULT_MODE");
+const DEFAULT_MODE: InvocationMode =
+  CONFIGURED_DEFAULT_MODE === "enqueue_and_process" ||
+  CONFIGURED_DEFAULT_MODE === "enqueue_only" ||
+  CONFIGURED_DEFAULT_MODE === "process_only"
+    ? CONFIGURED_DEFAULT_MODE
+    : "enqueue_only";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+const GEMINI_WORKER_URL = Deno.env.get("GEMINI_WORKER_URL");
+const GEMINI_WORKER_SECRET = Deno.env.get("GEMINI_WORKER_SECRET");
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -23,12 +36,7 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
-const GEMINI_KEYS = [
-  Deno.env.get("GEMINI_API_KEY"),
-  Deno.env.get("GEMINI_API_KEY_1"),
-  Deno.env.get("GEMINI_API_KEY_2"),
-  Deno.env.get("GEMINI_API_KEY_3"),
-].filter(Boolean);
+const GEMINI_API_KEY = Deno.env.get("GEMINI_API_KEY");
 
 const GEMINI_MODELS = (
   Deno.env.get("GEMINI_MODELS") || "gemini-2.5-flash,gemini-2.0-flash,gemini-1.5-flash"
@@ -54,8 +62,6 @@ Rules:
 Raw Text:
 ${rawText.substring(0, 30000)}
 `.trim();
-
-type InvocationMode = "enqueue_and_process" | "enqueue_only" | "process_only";
 
 let lastGeminiCallAt = 0;
 let geminiQueue: Promise<void> = Promise.resolve();
@@ -218,24 +224,9 @@ async function enqueueGemini<T>(task: () => Promise<T>): Promise<T> {
   return queued;
 }
 
-class GeminiKeyRotator {
-  private cursor = 0;
-  private exhausted = new Set<number>();
-
-  private next(): { key: string; index: number } | null {
-    const total = GEMINI_KEYS.length;
-    for (let i = 0; i < total; i++) {
-      const idx = (this.cursor + i) % total;
-      if (!this.exhausted.has(idx)) {
-        this.cursor = (idx + 1) % total;
-        return { key: GEMINI_KEYS[idx], index: idx };
-      }
-    }
-    return null;
-  }
-
-  async generateContent(requestId: string, prompt: string): Promise<string | null> {
-    if (GEMINI_KEYS.length === 0) {
+class LocalGeminiContentGenerator implements ArticleContentGenerator {
+  async generateContent(requestId: string, rawText: string): Promise<string | null> {
+    if (!GEMINI_API_KEY) {
       log("error", requestId, "gemini.keys_missing");
       return null;
     }
@@ -245,71 +236,88 @@ class GeminiKeyRotator {
       return null;
     }
 
-    while (true) {
-      const entry = this.next();
-      if (!entry) {
-        log("error", requestId, "gemini.keys_exhausted");
-        return null;
-      }
+    for (const modelName of GEMINI_MODELS) {
+      try {
+        const text = await enqueueGemini(async () => {
+          const genAI = new GoogleGenerativeAI(GEMINI_API_KEY);
+          const model = genAI.getGenerativeModel({ model: modelName });
+          const result = await model.generateContent(GEMINI_PROMPT(rawText));
+          return result.response.text()?.replace(/[\u2013\u2014]/g, "-") || null;
+        });
 
-      const { key, index } = entry;
+        log("info", requestId, "gemini.success", { model: modelName });
+        return text;
+      } catch (error: unknown) {
+        const status = (error as any)?.status ?? (error as any)?.statusCode ?? 0;
+        const message = String((error as any)?.message || "").toLowerCase();
 
-      for (const modelName of GEMINI_MODELS) {
-        try {
-          const text = await enqueueGemini(async () => {
-            const genAI = new GoogleGenerativeAI(key);
-            const model = genAI.getGenerativeModel({ model: modelName });
-            const result = await model.generateContent(prompt);
-            return result.response.text()?.replace(/[\u2013\u2014]/g, "-") || null;
-          });
-
-          log("info", requestId, "gemini.success", {
-            keyIndex: index + 1,
-            model: modelName,
-          });
-          return text;
-        } catch (error: unknown) {
-          const status = (error as any)?.status ?? (error as any)?.statusCode ?? 0;
-          const message = String((error as any)?.message || "").toLowerCase();
-
-          if (status === 429) {
-            log("warn", requestId, "gemini.rate_limited", {
-              keyIndex: index + 1,
-              model: modelName,
-            });
-            this.exhausted.add(index);
-            break;
-          }
-
-          if (status === 404 || message.includes("not found") || message.includes("unknown model")) {
-            log("warn", requestId, "gemini.model_unavailable", {
-              keyIndex: index + 1,
-              model: modelName,
-              error: toErrorInfo(error),
-            });
-            continue;
-          }
-
-          log("error", requestId, "gemini.failed", {
-            keyIndex: index + 1,
+        if (status === 404 || message.includes("not found") || message.includes("unknown model")) {
+          log("warn", requestId, "gemini.model_unavailable", {
             model: modelName,
             error: toErrorInfo(error),
           });
-          throw error;
+          continue;
         }
-      }
 
-      if (this.exhausted.has(index)) {
-        continue;
+        log("error", requestId, "gemini.failed", {
+          model: modelName,
+          error: toErrorInfo(error),
+        });
+        throw error;
       }
-
-      log("error", requestId, "gemini.no_available_models_for_key", {
-        keyIndex: index + 1,
-        modelsTried: GEMINI_MODELS,
-      });
-      return null;
     }
+
+    log("error", requestId, "gemini.no_available_models", {
+      modelsTried: GEMINI_MODELS,
+    });
+    return null;
   }
+}
+
+class WorkerGeminiContentGenerator implements ArticleContentGenerator {
+  constructor(private readonly url: string, private readonly secret?: string | null) {}
+
+  async generateContent(requestId: string, rawText: string): Promise<string | null> {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+    };
+
+    if (this.secret) {
+      headers.Authorization = `Bearer ${this.secret}`;
+    }
+
+    const response = await fetch(this.url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ requestId, rawText }),
+      signal: AbortSignal.timeout(60_000),
+    });
+
+    if (!response.ok) {
+      const message = await response.text().catch(() => "");
+      throw new Error(`Gemini worker failed with ${response.status}: ${message.slice(0, 500)}`);
+    }
+
+    const payload = await response.json();
+    const content =
+      typeof payload?.content === "string"
+        ? payload.content.replace(/[\u2013\u2014]/g, "-").trim()
+        : null;
+
+    log("info", requestId, "gemini.worker_success", {
+      model: payload?.model ?? null,
+    });
+
+    return content;
+  }
+}
+
+function createContentGenerator(): ArticleContentGenerator {
+  if (GEMINI_WORKER_URL) {
+    return new WorkerGeminiContentGenerator(GEMINI_WORKER_URL, GEMINI_WORKER_SECRET);
+  }
+
+  return new LocalGeminiContentGenerator();
 }
 
 async function fetchAndExtractText(
@@ -593,7 +601,10 @@ async function markArticleProcessed(
   }
 }
 
-async function processSingleQueuedArticle(requestId: string, rotator: GeminiKeyRotator) {
+async function processSingleQueuedArticle(
+  requestId: string,
+  contentGenerator: ArticleContentGenerator,
+) {
   const { data: claimedRows, error: claimError } = await supabase.rpc(
     "claim_next_article_for_processing",
   );
@@ -670,7 +681,7 @@ async function processSingleQueuedArticle(requestId: string, rotator: GeminiKeyR
   let geminiResult: string | null = null;
 
   try {
-    geminiResult = await rotator.generateContent(requestId, GEMINI_PROMPT(scraped.text));
+    geminiResult = await contentGenerator.generateContent(requestId, scraped.text);
   } catch (error: unknown) {
     const reason = `Gemini call failed: ${toErrorInfo(error).message || "unknown error"}`;
     await markArticleProcessingFailure(
@@ -751,7 +762,7 @@ serve(async (req) => {
   log("info", requestId, "function.start", { mode });
 
   try {
-    const rotator = new GeminiKeyRotator();
+    const contentGenerator = createContentGenerator();
     const staleRecovered = await recoverStaleInProgress(requestId);
     const queueDepthBefore = await getQueueDepth(requestId);
 
@@ -786,7 +797,7 @@ serve(async (req) => {
     };
 
     if (mode === "process_only" || mode === "enqueue_and_process") {
-      processed = await processSingleQueuedArticle(requestId, rotator);
+      processed = await processSingleQueuedArticle(requestId, contentGenerator);
     }
 
     const queueDepthAfter = await getQueueDepth(requestId);

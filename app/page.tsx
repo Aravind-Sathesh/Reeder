@@ -269,7 +269,7 @@ export default function Home() {
     if (shouldTriggerRefresh) {
       setIsRefreshing(true);
       supabase.functions
-        .invoke('process-feeds')
+        .invoke('process-feeds', { body: { mode: 'enqueue_only' } })
         .then(({ data, error }) => {
           if (error) {
             console.error('process-feeds failed', error);
